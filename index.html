@@ -1,0 +1,138 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>TerraTwin — Sim2Real Gap Lab for Quadruped Robots</title>
+<style>
+:root{--bg:#0b1117;--panel:#121c26;--line:#22303f;--txt:#dce8f2;--mut:#8aa3b8;--acc:#35d0a5;--warn:#ffb454;--bad:#ff6b6b}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--txt);font:14px/1.5 system-ui,Segoe UI,Roboto,sans-serif}
+header{padding:18px 24px;border-bottom:1px solid var(--line)}h1{margin:0;font-size:24px}h1 span{color:var(--acc)}
+.sub{color:var(--mut);max-width:900px}.wrap{display:grid;grid-template-columns:1fr 340px;gap:16px;padding:16px 24px}
+@media(max-width:900px){.wrap{grid-template-columns:1fr}}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:14px}
+canvas{width:100%;border-radius:8px;background:#0e1620}
+label{display:block;margin:10px 0 2px;color:var(--mut);font-size:12px;text-transform:uppercase;letter-spacing:.05em}
+input[type=range]{width:100%}select,button{background:#1a2836;color:var(--txt);border:1px solid var(--line);border-radius:8px;padding:8px 10px}
+button{cursor:pointer;background:var(--acc);color:#06251c;font-weight:700;border:0;margin:6px 6px 0 0}
+button.alt{background:#1a2836;color:var(--txt);border:1px solid var(--line)}
+.kpi{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin-top:12px}
+.kpi div{background:#0e1620;border:1px solid var(--line);border-radius:10px;padding:10px}.kpi b{font-size:20px;display:block}
+.bar{height:14px;background:#0e1620;border-radius:7px;overflow:hidden;margin:4px 0 10px}.bar i{display:block;height:100%}
+small{color:var(--mut)}code{color:var(--acc)}
+</style></head><body>
+<header><h1>Terra<span>Twin</span></h1>
+<p class="sub">A Sim2Real gap lab for quadruped robots. Procedural terrain, semantic perception confusion, domain randomization, and a CVaR-style risk-aware safety controller — evaluated with seeded Monte Carlo batches so every number is reproducible. Companion Python core: <code>sim_core.py</code> (stdlib only, 17 unit tests).</p></header>
+<div class="wrap">
+<div class="card">
+<canvas id="cv" width="960" height="560"></canvas>
+<div class="kpi">
+<div><small>Episode</small><b id="kEp">—</b></div>
+<div><small>Risk score</small><b id="kRisk">—</b></div>
+<div><small>Gait</small><b id="kGait">—</b></div>
+<div><small>Slip events</small><b id="kSlip">—</b></div>
+</div>
+<div id="mc" style="margin-top:16px"></div>
+</div>
+<div class="card">
+<label>Terrain preset</label>
+<select id="preset"><option value="mixed">Mixed proving ground</option><option value="winter">Winter black-ice</option><option value="trail">Muddy trail</option><option value="quarry">Gravel quarry</option></select>
+<label>Policy</label>
+<select id="policy"><option value="baseline">Baseline (sim-trained)</option><option value="risk" selected>Risk-aware safety controller</option><option value="oracle">Oracle (true friction)</option></select>
+<label>Friction noise <span id="vFric"></span></label><input type="range" id="fric" min="0" max="60" value="25">
+<label>Sensor noise <span id="vSens"></span></label><input type="range" id="sens" min="0" max="60" value="20">
+<label>Actuation latency ms <span id="vLat"></span></label><input type="range" id="lat" min="0" max="300" value="80" step="10">
+<label>Payload mass kg <span id="vMass"></span></label><input type="range" id="mass" min="10" max="30" value="15">
+<label>Lighting (lux factor) <span id="vLux"></span></label><input type="range" id="lux" min="10" max="100" value="70">
+<label>Seed</label><input type="range" id="seed" min="1" max="999" value="42">
+<div><button id="run">▶ Run episode</button><button id="batch" class="alt">Monte Carlo ×200</button><button id="exp" class="alt">Export gap report</button></div>
+<p><small>How it works: each cell has true friction μ, drag and roughness. The robot only sees a noisy semantic label (ice is confused with flat tarmac in low light). Slip probability rises when required traction exceeds μ; the risk-aware policy slows down and drops from bound → trot → crawl as estimated risk grows. Falls end the episode.</small></p>
+</div></div>
+<script>
+"use strict";
+// Seeded RNG (mulberry32) — same family as sim_core.py
+function rng(seed){let a=seed>>>0;return()=>{a|=0;a=a+0x6D2B79F5|0;let t=Math.imul(a^a>>>15,1|a);t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296}}
+const T={flat:{mu:.88,drag:.03,c:"#3a4756"},grass:{mu:.72,drag:.08,c:"#2e6b3e"},gravel:{mu:.62,drag:.12,c:"#7a6a4f"},mud:{mu:.42,drag:.28,c:"#5b4232"},ice:{mu:.16,drag:.01,c:"#a8d8ea"},slope:{mu:.55,drag:.10,c:"#6b5b8f"}};
+const COLS=60,ROWS=35,CELL=16;
+let world=[],agent=null,anim=null,lastReport=null;
+const $=id=>document.getElementById(id);
+function params(){return{fric:+$("fric").value/100,sens:+$("sens").value/100,lat:+$("lat").value,mass:+$("mass").value,lux:+$("lux").value/100,seed:+$("seed").value,policy:$("policy").value,preset:$("preset").value}}
+function genWorld(p){
+ const r=rng(p.seed*7919+13);world=[];
+ const weights={mixed:[.3,.2,.15,.12,.1,.13],winter:[.35,.05,.05,.05,.4,.1],trail:[.15,.3,.1,.35,.02,.08],quarry:[.2,.05,.45,.1,.02,.18]}[p.preset];
+ const names=Object.keys(T);
+ // blob patches via random walk seeds
+ let grid=Array.from({length:ROWS},()=>Array(COLS).fill("flat"));
+ for(let i=0;i<90;i++){let x=(r()*COLS)|0,y=(r()*ROWS)|0;let u=r(),acc=0,name="flat";
+   for(let k=0;k<names.length;k++){acc+=weights[k];if(u<acc){name=names[k];break}}
+   const rad=2+r()*6;
+   for(let dy=-rad;dy<rad;dy++)for(let dx=-rad;dx<rad;dx++){const xx=x+dx|0,yy=y+dy|0;
+     if(xx>=0&&yy>=0&&xx<COLS&&yy<ROWS&&dx*dx+dy*dy<rad*rad&&r()<.85)grid[yy][xx]=name;}}
+ for(let y=0;y<ROWS;y++){grid[y][0]=grid[y][1]="flat";grid[y][COLS-1]=grid[y][COLS-2]="flat";}
+ world=grid;draw();
+}
+function perceive(trueName,p,r){
+ // semantic confusion: ice->flat in low light, mud->grass, gravel->flat
+ let err=p.sens+(1-p.lux)*.45;
+ if(r()<err){if(trueName==="ice")return"flat";if(trueName==="mud")return"grass";if(trueName==="gravel")return"flat";if(trueName==="slope")return"grass";}
+ return trueName;
+}
+function episode(p,seed,policy){
+ const r=rng(seed);let x=1,y=ROWS/2,energy=0,slips=0,time=0;
+ const latSteps=Math.round(p.lat/50);let queue=[];
+ for(let step=0;step<1160;step++){
+  const cx=Math.min(COLS-1,x|0),cy=Math.max(0,Math.min(ROWS-1,y|0));
+  const trueName=world[cy][cx];const trueMu=T[trueName].mu*(1+(r()*2-1)*p.fric);
+  const seen=perceive(trueName,p,r);
+  const estMu=policy==="oracle"?trueMu:T[seen].mu;
+  const risk=Math.max(0,Math.min(1,(0.75-estMu)/0.75));
+  let gait,speed;
+  if(policy==="risk"){gait=risk>.55?"crawl":risk>.3?"trot":"bound";speed=gait==="crawl"?.55:gait==="trot"?.95:1.35;}
+  else{gait="bound";speed=1.35;}
+  queue.push({gait,speed});if(queue.length>latSteps){const c=queue.shift();gait=c.gait;speed=c.speed;}
+  const demand=speed*(gait==="bound"?.62:gait==="trot"?.45:.3)*(p.mass/15);
+  const slipP=Math.max(0,Math.min(.9,(demand-trueMu)*1.4));
+  if(r()<slipP){slips++;if(r()<slipP*.55)return{ok:false,x,energy,slips,time,risk,gait};}
+  x+=speed*.09;y+= (r()-.5)*.25 + (ROWS/2-y)*.01;
+  energy+=speed*speed*p.mass*(1+T[trueName].drag*4)*.05;time+=.05;
+  if(x>=COLS-2)return{ok:true,x,energy,slips,time,risk,gait};
+ }
+ return{ok:false,x,energy,slips,time,risk:1,gait:"crawl"};
+}
+function draw(agentPos){
+ const ctx=$("cv").getContext("2d");
+ for(let y=0;y<ROWS;y++)for(let x=0;x<COLS;x++){ctx.fillStyle=T[world[y][x]].c;ctx.fillRect(x*CELL,y*CELL,CELL-1,CELL-1);}
+ ctx.fillStyle="#35d0a5";ctx.fillRect((COLS-2)*CELL,0,3,ROWS*CELL);
+ if(agentPos){ctx.fillStyle="#fff";ctx.beginPath();ctx.arc(agentPos.x*CELL,agentPos.y*CELL,9,0,7);ctx.fill();
+  ctx.fillStyle="#06251c";ctx.font="bold 11px sans-serif";ctx.fillText("🐕",agentPos.x*CELL-7,agentPos.y*CELL+4);}
+}
+function runEpisode(){
+ const p=params();genWorld(p);cancelAnimationFrame(anim);
+ // animated replay of a single seeded episode (visual), stats from episode()
+ const res=episode(p,p.seed*104729,p.policy);
+ let x=1,y=ROWS/2;const r=rng(p.seed*31+7);
+ const tick=()=>{x+=.14;y+=(r()-.5)*.3+(ROWS/2-y)*.02;draw({x,y});
+  $("kEp").textContent=res.ok?"SUCCESS ✓":"FELL ✗";$("kRisk").textContent=res.risk.toFixed(2);
+  $("kGait").textContent=res.gait;$("kSlip").textContent=res.slips;
+  if(x<Math.min(COLS-2,res.x))anim=requestAnimationFrame(tick);};
+ tick();
+}
+function batch(){
+ const p=params();genWorld(p);const out={};
+ for(const pol of["baseline","risk","oracle"]){
+  let ok=0,slips=0,en=0;const N=200;
+  for(let i=0;i<N;i++){const e=episode(p,p.seed*100003+i*97,pol);if(e.ok)ok++;slips+=e.slips;en+=e.energy;}
+  out[pol]={success:ok/N,slips:slips/N,energy:en/N};}
+ lastReport={tool:"TerraTwin",seed:p.seed,preset:p.preset,domainRandomization:{frictionNoise:p.fric,sensorNoise:p.sens,latencyMs:p.lat,massKg:p.mass,lighting:p.lux},policies:out,sim2realGap:+(out.oracle.success-out.baseline.success).toFixed(3),generated:new Date().toISOString()};
+ const row=(name,v,col)=>`<div><small>${name} — success ${(v.success*100).toFixed(0)}% · slips/ep ${v.slips.toFixed(1)} · energy ${v.energy.toFixed(0)}J</small><div class="bar"><i style="width:${v.success*100}%;background:${col}"></i></div></div>`;
+ $("mc").innerHTML="<h3>Monte Carlo ×200 per policy (seed "+p.seed+")</h3>"+
+  row("Baseline (sim-trained)",out.baseline,"#ff6b6b")+row("Risk-aware controller",out.risk,"#35d0a5")+row("Oracle (true μ)",out.oracle,"#ffb454")+
+  `<p><small>Sim2Real gap (oracle − baseline success): <b>${(lastReport.sim2realGap*100).toFixed(0)} pts</b>. Risk-aware recovers ${out.oracle.success>out.baseline.success?Math.round((out.risk.success-out.baseline.success)/(out.oracle.success-out.baseline.success)*100):0}% of the gap without privileged information.</small></p>`;
+}
+$("run").onclick=runEpisode;$("batch").onclick=batch;
+$("exp").onclick=()=>{if(!lastReport)batch();const a=document.createElement("a");
+ a.href=URL.createObjectURL(new Blob([JSON.stringify(lastReport,null,2)],{type:"application/json"}));
+ a.download="terratwin-gap-report.json";a.click();};
+for(const id of["fric","sens","lat","mass","lux","seed","preset","policy"])
+ $(id).addEventListener("input",()=>{const p=params();
+  $("vFric").textContent=p.fric.toFixed(2);$("vSens").textContent=p.sens.toFixed(2);
+  $("vLat").textContent=p.lat;$("vMass").textContent=p.mass;$("vLux").textContent=p.lux.toFixed(2);
+  genWorld(p);});
+genWorld(params());batch();
+</script></body></html>
